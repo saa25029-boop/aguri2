@@ -187,10 +187,22 @@
 
     <script type="module">
         // ==========================================
-        // 0. Firebase 連携モジュール（認証・Googleログイン・クラウド保存・全国ランキング）
+        // 0. Firebase 連携モジュール（認証永続化・Googleログイン・ユーザー別Firestore保存＆復元）
         // ==========================================
         import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import {
+            getAuth,
+            setPersistence,
+            browserLocalPersistence,
+            signInAnonymously,
+            signInWithCustomToken,
+            onAuthStateChanged,
+            GoogleAuthProvider,
+            signInWithPopup,
+            signInWithRedirect,
+            getRedirectResult,
+            signOut
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
         import { getFirestore, doc, getDoc, setDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
         const CUSTOM_FB_CONFIG_KEY = "pocket_farm_dx_custom_fb_config";
@@ -209,9 +221,10 @@
         let fbDb = null;
         let fbUser = null;
         let fbConnected = false;
-        let fbStatusMessage = "クラウド未接続（ローカルモード動作中）";
+        let fbStatusMessage = "クラウド接続準備中...";
         let leaderboardEntries = [];
         let unsubscribeLeaderboard = null;
+        let isRestoringCloudData = false;
 
         function updateGoogleHeaderUI() {
             const btnText = document.getElementById("googleHeaderText");
@@ -244,6 +257,29 @@
             return EMBEDDED_FIREBASE_CONFIG;
         }
 
+        async function syncAccountDataAfterAuth(user, isExplicitGoogleSignIn = false) {
+            if (!user || !fbDb) return;
+            fbUser = user;
+            fbConnected = true;
+            updateGoogleHeaderUI();
+
+            if (!user.isAnonymous) {
+                fbStatusMessage = `☁️ Googleアカウント連携中（${user.displayName || user.email || "ログイン済み"}）`;
+                // Googleアカウントでログイン中・復元時はクラウド上のユーザー専用データを優先して読み込む
+                const loaded = await loadFromFirestoreCloud(false, !isExplicitGoogleSignIn);
+                if (!loaded) {
+                    if (user.displayName && (!window.state.farmerName || window.state.farmerName === "森の開拓農家")) {
+                        window.state.farmerName = user.displayName.slice(0, 16);
+                    }
+                    await saveToFirestoreCloud(true);
+                }
+            } else {
+                fbStatusMessage = "☁️ クラウド接続済み（ゲストモード）";
+                await loadFromFirestoreCloud(true, true);
+            }
+            startLeaderboardListener();
+        }
+
         async function initFirebaseConnection() {
             const config = resolveFirebaseConfig();
             if (!config || !config.apiKey || !config.projectId) {
@@ -258,33 +294,51 @@
                 fbAuth = getAuth(fbApp);
                 fbDb = getFirestore(fbApp);
 
-                onAuthStateChanged(fbAuth, (user) => {
-                    fbUser = user;
-                    updateGoogleHeaderUI();
-                });
+                // ページを閉じて開き直してもGoogleログイン状態をブラウザに永続保持する
+                await setPersistence(fbAuth, browserLocalPersistence);
 
-                if (!fbAuth.currentUser) {
-                    if (typeof __initial_auth_token !== "undefined" && __initial_auth_token) {
-                        await signInWithCustomToken(fbAuth, __initial_auth_token);
-                    } else {
-                        await signInAnonymously(fbAuth);
+                // リダイレクトログインからの復帰結果があれば処理
+                try {
+                    const redirectRes = await getRedirectResult(fbAuth);
+                    if (redirectRes && redirectRes.user) {
+                        fbUser = redirectRes.user;
                     }
+                } catch (redirErr) {
+                    console.warn("Redirect result check:", redirErr);
                 }
 
-                fbUser = fbAuth.currentUser;
-                updateGoogleHeaderUI();
+                // 保存済みの認証セッション（Googleアカウント等）の復元完了を待機
+                if (typeof fbAuth.authStateReady === "function") {
+                    await fbAuth.authStateReady();
+                }
+
+                // すでにGoogleアカウント等でログイン済みならそのまま引き継ぐ（匿名ログインで上書きしない）
+                if (fbAuth.currentUser) {
+                    fbUser = fbAuth.currentUser;
+                } else if (typeof __initial_auth_token !== "undefined" && __initial_auth_token) {
+                    const cred = await signInWithCustomToken(fbAuth, __initial_auth_token);
+                    fbUser = cred.user;
+                } else {
+                    const cred = await signInAnonymously(fbAuth);
+                    fbUser = cred.user;
+                }
+
+                onAuthStateChanged(fbAuth, async (user) => {
+                    if (!user) return;
+                    const changed = !fbUser || fbUser.uid !== user.uid || fbUser.isAnonymous !== user.isAnonymous;
+                    fbUser = user;
+                    updateGoogleHeaderUI();
+                    if (changed) {
+                        await syncAccountDataAfterAuth(user, false);
+                    }
+                });
+
                 if (!fbUser) {
                     fbStatusMessage = "クラウド認証に失敗しました";
                     return false;
                 }
 
-                fbConnected = true;
-                fbStatusMessage = fbUser.isAnonymous
-                    ? "☁️ クラウド接続済み（ゲストモード）"
-                    : `☁️ Googleアカウント連携中（${fbUser.displayName || fbUser.email || "ログイン済み"}）`;
-
-                await loadFromFirestoreCloud(true);
-                startLeaderboardListener();
+                await syncAccountDataAfterAuth(fbUser, false);
                 return true;
             } catch (err) {
                 console.warn("Firebase init error:", err);
@@ -300,32 +354,33 @@
                 const ok = await initFirebaseConnection();
                 if (!ok || !fbAuth) {
                     if (typeof window.showToast === "function") {
-                        window.showToast("⚠️ 先に Firebase 設定（apiKey / authDomain / projectId）を登録してください", "warn");
+                        window.showToast("⚠️ 先に Firebase 設定を確認してください", "warn");
                     }
                     return false;
                 }
             }
             try {
+                await setPersistence(fbAuth, browserLocalPersistence);
                 const provider = new GoogleAuthProvider();
                 provider.setCustomParameters({ prompt: "select_account" });
-                const result = await signInWithPopup(fbAuth, provider);
-                fbUser = result.user;
-                fbConnected = true;
-                fbStatusMessage = `☁️ Googleアカウント連携中（${fbUser.displayName || fbUser.email || "ログイン済み"}）`;
-                updateGoogleHeaderUI();
 
-                if (fbUser.displayName && (!window.state.farmerName || window.state.farmerName === "森の開拓農家")) {
-                    window.state.farmerName = fbUser.displayName.slice(0, 16);
+                let resultUser = null;
+                try {
+                    const result = await signInWithPopup(fbAuth, provider);
+                    resultUser = result.user;
+                } catch (popupErr) {
+                    if (popupErr && (popupErr.code === "auth/popup-blocked" || popupErr.code === "auth/operation-not-supported-in-this-environment")) {
+                        await signInWithRedirect(fbAuth, provider);
+                        return true;
+                    }
+                    throw popupErr;
                 }
 
-                const loaded = await loadFromFirestoreCloud(false);
-                if (!loaded) {
-                    await saveToFirestoreCloud(true);
-                }
-                startLeaderboardListener();
-
-                if (typeof window.showToast === "function") {
-                    window.showToast(`🎉 Googleアカウント（${fbUser.displayName || fbUser.email}）でログインしました！`, "gold");
+                if (resultUser) {
+                    await syncAccountDataAfterAuth(resultUser, true);
+                    if (typeof window.showToast === "function") {
+                        window.showToast(`🎉 Googleアカウント（${resultUser.displayName || resultUser.email}）でログイン＆データを同期しました！`, "gold");
+                    }
                 }
                 return true;
             } catch (err) {
@@ -346,14 +401,16 @@
         async function logoutFromGoogleAccount() {
             if (!fbAuth) return false;
             try {
+                // ログアウト前に現在のGoogleアカウントデータを確実にクラウド保存
+                await saveToFirestoreCloud(true);
                 await signOut(fbAuth);
-                await signInAnonymously(fbAuth);
-                fbUser = fbAuth.currentUser;
+                const anonCred = await signInAnonymously(fbAuth);
+                fbUser = anonCred.user;
                 fbStatusMessage = "☁️ クラウド接続済み（ゲストモード）";
                 updateGoogleHeaderUI();
                 startLeaderboardListener();
                 if (typeof window.showToast === "function") {
-                    window.showToast("👋 Googleアカウントからログアウトし、ゲストモードに戻りました", "info");
+                    window.showToast("👋 Googleアカウントからログアウトしました（再ログインでいつでも復元できます）", "info");
                 }
                 return true;
             } catch (err) {
@@ -363,7 +420,7 @@
         }
 
         async function saveToFirestoreCloud(silent = true) {
-            if (!fbConnected || !fbDb || !fbUser) return false;
+            if (!fbConnected || !fbDb || !fbUser || isRestoringCloudData) return false;
             try {
                 const compactTiles = {};
                 for (const key in window.state.tiles) {
@@ -374,6 +431,9 @@
                 const payload = {
                     saveJson: JSON.stringify(Object.assign({}, window.state, { tiles: compactTiles })),
                     updatedAt: Date.now(),
+                    ownerUid: fbUser.uid,
+                    ownerEmail: fbUser.email || "",
+                    ownerName: fbUser.displayName || window.state.farmerName || "森の開拓農家",
                     year: window.state.year || 1,
                     day: window.state.day || 1,
                     totalHarvested: window.state.totalHarvested || 0
@@ -385,7 +445,7 @@
                 const lbRef = doc(fbDb, "artifacts", appId, "public", "data", "farmLeaderboard", fbUser.uid);
                 await setDoc(lbRef, {
                     uid: fbUser.uid,
-                    farmerName: window.state.farmerName || "森の開拓農家",
+                    farmerName: window.state.farmerName || fbUser.displayName || "森の開拓農家",
                     rankName: typeof window.getFarmerRank === "function" ? window.getFarmerRank() : "見習い農家",
                     totalHarvested: window.state.totalHarvested || 0,
                     money: window.state.money || 0,
@@ -395,34 +455,40 @@
                 });
 
                 if (!silent && typeof window.showToast === "function") {
-                    window.showToast("☁️ クラウドへ農園データ＆ランキングを保存しました！", "gold");
+                    window.showToast("☁️ クラウド（Firestore）へユーザーデータを保存しました！", "gold");
                 }
                 return true;
             } catch (err) {
                 console.warn("Firestore save error:", err);
                 if (!silent && typeof window.showToast === "function") {
-                    window.showToast("⚠️ クラウド保存に失敗しました", "warn");
+                    window.showToast("⚠️ クラウド保存に失敗しました（Firestoreルールをご確認ください）", "warn");
                 }
                 return false;
             }
         }
 
-        async function loadFromFirestoreCloud(onlyIfNewer = false) {
+        async function loadFromFirestoreCloud(onlyIfNewer = false, silent = false) {
             if (!fbConnected || !fbDb || !fbUser) return false;
+            isRestoringCloudData = true;
             try {
                 const userSaveRef = doc(fbDb, "artifacts", appId, "users", fbUser.uid, "farmSaves", "main");
                 const snap = await getDoc(userSaveRef);
                 if (!snap.exists()) {
+                    isRestoringCloudData = false;
                     await saveToFirestoreCloud(true);
                     return false;
                 }
                 const data = snap.data();
-                if (!data || !data.saveJson) return false;
+                if (!data || !data.saveJson) {
+                    isRestoringCloudData = false;
+                    return false;
+                }
 
                 if (onlyIfNewer) {
                     const cloudHarvest = data.totalHarvested || 0;
                     const localHarvest = window.state.totalHarvested || 0;
                     if (cloudHarvest < localHarvest) {
+                        isRestoringCloudData = false;
                         await saveToFirestoreCloud(true);
                         return false;
                     }
@@ -431,14 +497,20 @@
                 const parsed = JSON.parse(data.saveJson);
                 if (parsed && typeof parsed === "object" && parsed.tiles && typeof window.applyLoadedState === "function") {
                     window.applyLoadedState(parsed);
-                    if (!onlyIfNewer && typeof window.showToast === "function") {
-                        window.showToast("☁️ クラウドから農園データを復元しました！", "gold");
+                    // ローカルキャッシュにも同期して次回オフライン起動時も最新状態を維持
+                    try {
+                        localStorage.setItem("pocket_farm_dx_save_v5", data.saveJson);
+                    } catch (e) {}
+                    if (!silent && typeof window.showToast === "function") {
+                        window.showToast("☁️ クラウドからあなたの農園データを復元しました！", "gold");
                     }
+                    isRestoringCloudData = false;
                     return true;
                 }
             } catch (err) {
                 console.warn("Firestore load error:", err);
             }
+            isRestoringCloudData = false;
             return false;
         }
 
@@ -468,7 +540,7 @@
             loginGoogle: loginWithGoogleAccount,
             logoutGoogle: logoutFromGoogleAccount,
             save: saveToFirestoreCloud,
-            load: loadFromFirestoreCloud,
+            load: (onlyIfNewer = false) => loadFromFirestoreCloud(onlyIfNewer, false),
             getStatus: () => ({
                 connected: fbConnected,
                 message: fbStatusMessage,
